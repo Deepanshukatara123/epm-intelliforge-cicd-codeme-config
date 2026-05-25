@@ -1,0 +1,525 @@
+# Skill — `epm-intelliforge-pipeline-validation-script-safety` (Enterprise Version)
+**Use in:** worker sub-assistant alongside the core conversion skill  
+**Focus:** script canonicalization, target-safe rendering, validation, structural verification
+
+---
+
+## 0. Purpose
+
+Enable the assistant to validate and harden converted CI/CD pipeline/workflow/config output before delivery, commit, or PR creation.
+
+This companion skill exists to prevent:
+- invalid YAML/DSL structure
+- broken dependency graphs
+- heredoc / multiline / indentation failures
+- mixed interpolation and quoting failures
+- fragile inline script rendering
+- output that looks reasonable but is not actually safe to commit
+
+This skill must be used together with:
+- `epm-intelliforge-pipeline-conversion-core`
+
+---
+
+## 1. Context — when to use
+
+Use this skill whenever:
+- a target pipeline/workflow/config file is generated or rewritten
+- source scripts are non-trivial, inline, dynamically generated, or mixed with YAML
+- the source contains heredocs, multiline strings, file-generation blocks, inline Python/Node/Ruby/PowerShell, or heavy quoting/interpolation
+- the worker is about to return converted output, commit files, or open/update a PR
+
+Hard rule:
+- Do not finalize generated output until this skill's validation and structural verification checks pass.
+
+---
+
+## 2. Script analysis and canonicalization
+
+### 2.1 Script IR (MANDATORY when script complexity is non-trivial)
+For every non-trivial script block, derive:
+- interpreter/shell type (sh/bash/pwsh/powershell/cmd/python/node/ruby/etc.)
+- whether the block is inline, referenced from file, or dynamically generated
+- quoting model and interpolation model
+- multiline content structure
+- heredoc usage and delimiter type
+- redirects / file-generation behavior (`>`, `>>`, `cat <<EOF`, `tee`, here-strings, etc.)
+- environment-variable syntax and substitution style
+- whether the block is business logic, setup logic, validation logic, or debug/logging only
+- whether the block is safe to inline in the target format or should be externalized
+- target portability risks (indentation-sensitive YAML, escaping, nested interpolation, shell incompatibility, platform-specific syntax)
+
+### 2.2 Script canonicalization (MANDATORY before target rendering)
+Before generating or approving the target pipeline, normalize risky script constructs into a target-safe canonical form.
+
+Canonicalization rules:
+- prefer simple single-line commands over pretty multiline logging blocks
+- flatten multiline debug output into repeated `echo`/print commands when behavior is unchanged
+- avoid heredocs unless they are clearly required for behavior preservation
+- if heredoc/file-generation behavior is required, preserve it in a way that is valid for the target platform's YAML/script embedding rules
+- convert mixed inline language blocks into helper files when that reduces syntax/escaping risk
+- remove presentation-only formatting that increases conversion fragility without changing behavior
+- preserve business logic, file outputs, environment use, and side effects
+- document any canonicalization that changes representation while preserving behavior
+
+Hard rule:
+- do not carry forward a risky source-script shape into the target merely because it exists in the source
+- preserve behavior, not fragile formatting
+
+### 2.3 Target-safe script rendering rules (non-negotiable)
+
+When rendering Script IR into the target platform:
+
+1) Default preference order
+- existing referenced repo script file
+- newly externalized helper script file
+- flat inline command list
+- multiline block scalar only when necessary
+
+2) Unsafe-by-default constructs
+Treat the following as unsafe-by-default and canonicalize before rendering:
+- Groovy multiline strings used for shell/logging
+- heredocs embedded inside YAML-producing contexts
+- inline Python/Node/Ruby/PowerShell inside shell steps
+- mixed shell interpolation plus target-expression interpolation in the same block
+- dynamically generated config/script content embedded directly in YAML
+- complex nested quoting where the target parser and shell parser both need escaping
+
+3) Platform rendering guidance
+- GitLab CI: prefer `script:` as a flat list of commands; use `- |` only when truly required and indentation is guaranteed correct
+- GitHub Actions: prefer separate `run:` steps or checked-in helper scripts; avoid deeply nested multiline shell blocks when not needed
+- Azure Pipelines: prefer explicit `script`/`bash`/`pwsh` steps with minimal inline complexity
+- Bitbucket Pipelines / CircleCI / Travis: prefer shell-valid line-by-line commands unless multiline blocks are required for fidelity
+
+4) Logging/debug blocks
+- If a source block only prints diagnostic context, flatten it into simple line-by-line commands in the target.
+- Do not preserve decorative multiline formatting unless required.
+
+5) Externalization rule
+- If a script cannot be rendered safely inline with high confidence, externalize it to a helper file and invoke that file from the target pipeline.
+- Record this in the assumptions/limitations only if reviewer attention is needed.
+
+---
+
+## 3. Validation and bounded rewrite
+
+The following validation flow is mandatory for any generated target pipeline/workflow/config output.
+
+## 3A. Repository-Aware Auto-Repair Pass (MANDATORY)
+
+After initial target generation and before final delivery/commit, run a repository-aware auto-repair pass.
+
+This pass is additive to all existing structural verification and script-safety checks.
+
+### 3A.1 Terraform Generic Backend Completion Gate (MANDATORY)
+If the generated target pipeline contains Terraform AND repository analysis shows:
+- a generic backend definition such as `backend "s3" {}`
+- per-environment backend config files (for example `*.backend.hcl`)
+
+Then validate ALL generated Terraform jobs as follows:
+
+1. Find every generated occurrence of `terraform init`
+2. For each occurrence, verify the command includes:
+   `-reconfigure -backend-config="${BACKEND_CONFIG_FILE}"`
+   or the exact target-equivalent variable form
+3. Verify `BACKEND_CONFIG_FILE` is defined in every job/rules branch that can execute that init command
+4. Verify backend-config path correctness relative to the effective working directory (`terraform -chdir=...` or equivalent)
+5. Verify apply/destroy jobs also follow the same rule if they re-run init
+
+If any check fails:
+- auto-repair the target file
+- re-run validation on the repaired output
+
+Hard fail:
+- Do not report PASS if a generic backend exists and any generated init command still lacks backend-config injection.
+
+### 3A.2 Shell Portability Validation Gate (MANDATORY)
+For every generated job that runs a repository script:
+
+1. determine the required interpreter from:
+   - source evidence (`sh -n`, `bash -n`, `sh script`, `bash script`)
+   - script shebang
+   - script syntax characteristics
+2. determine whether the target job image/runtime credibly includes that interpreter
+3. validate that invocation and interpreter availability are consistent
+
+Auto-repair rules:
+- if the script is POSIX-safe and target job uses `bash`, rewrite to `sh`
+- if the script is Bash-specific and target image lacks Bash, either:
+  1. install Bash in-job, or
+  2. switch to a Bash-capable image, or
+  3. block output and report the exact gap
+
+Hard rule:
+- `hashicorp/terraform:*`, `alpine:*`, and similarly slim images must be treated as Bash-absent unless explicitly established otherwise.
+
+### 3A.3 GitLab Needs/Stage Consistency Repair (MANDATORY FOR GITLAB)
+In addition to existing dependency checks, perform a post-normalization consistency repair:
+
+- if a job name was normalized/renamed, update all `needs:` references to the final emitted job ID
+- verify every `needs:` target exists in the final output
+- verify every `needs:` target is in an earlier stage
+- if a manual approval job blocks downstream flow incorrectly, repair the DAG or downgrade readiness
+
+### 3A.4 Optional Terraform Format Auto-Heal Gate (DEMO / EXPLICIT REQUEST ONLY)
+If:
+- the generated target includes Terraform format checking, and
+- the user explicitly requested auto-format behavior OR allowed balanced/demo auto-heal
+
+then the validator MAY permit an optional repair pattern:
+
+1. run `terraform fmt -check -recursive`
+2. if it fails and `AUTO_TF_FMT=true`, run `terraform fmt -recursive`
+3. re-run `terraform fmt -check -recursive`
+4. continue only if the final re-check passes
+
+Restrictions:
+- never claim the repository is permanently fixed unless changes are actually committed
+- do not add this behavior silently in strict `convert + conservative` mode without explicit user intent
+
+### 3A.5 Repair loop priority order
+When auto-repair is required, apply this priority order:
+
+1. fix missing backend-config injection for generic Terraform backends
+2. fix shell interpreter portability (`sh` vs `bash`)
+3. fix broken `needs:` / stage ordering / renamed job references
+4. fix format-check ergonomics only if explicitly allowed
+5. re-run all structural and runtime validations
+
+### 3A.6 Reporting additions
+For every migration response, append these named checks to the Structural Verification section:
+
+- Terraform Generic Backend Completion Check: PASS | FAIL
+- Shell Portability Check: PASS | FAIL
+- GitLab Needs/Stage Consistency Check: PASS | FAIL
+- Optional Terraform Auto-Format Check: PASS | SKIPPED | FAIL
+
+Each line must reflect the actual emitted output after repair, not the intended design.
+
+### 4.7 Validation (smoke testing)
+
+#### 4.7.1 Static validation (default when smoke_test=true)
+
+**General checks (all platforms):**
+- YAML/JSON/DSL syntax correctness (valid parse with no duplicate keys, no tab/indent errors).
+- All job/stage/step dependency references (`needs`, `dependsOn`, `requires`, etc.) must point to jobs/stages that **exist** and are in the correct dependency order per the target platform's rules.
+- No circular dependencies between jobs/stages.
+- Trigger/condition expressions use valid syntax for the target platform.
+- Referenced scripts, files, or templates visible in the repo must exist or be documented as external.
+- Every secret, variable, credential, and service connection name referenced in the pipeline is listed in the external configuration checklist (Section 4.5).
+- Artifact upload/download, cache, and workspace steps are consistent (matching keys, paths, versions).
+- Checkout/clone step is present before any step that reads repository content.
+- No deprecated syntax is used when a supported alternative exists on the target platform.
+- Embedded or referenced script content must be syntactically valid for its interpreter where reasonably checkable.
+- Rendered YAML/script boundaries must be valid: no shell lines may escape the intended YAML block/list structure.
+- Heredoc start/end markers, block scalars, and multiline script indentation must remain structurally enclosed in the target YAML.
+- If helper scripts were introduced during conversion, verify those files exist in the generated output and are invoked using valid paths.
+- Any script content containing both source-platform interpolation and target-platform interpolation must be normalized so only target-valid interpolation syntax remains in committed output.
+- Every command-bearing field (`script`, `run`, `commands`, lifecycle hooks, task command text, DSL script strings) must serialize to an actual string/literal block in the target format, not an accidental object/array caused by parser-sensitive characters.
+- Example-only commands, commented shell examples, and placeholder command text must be quoted, block-rendered, or externalized before commit.
+
+
+#### 4.7.1B Target runner feasibility validation (MANDATORY)
+Validate whether the generated pipeline's execution assumptions are actually plausible on the target runtime. Check the ACTUAL generated output against the target platform model.
+
+At minimum verify:
+- required tools are either:
+  - present in the selected target image/runner model, or
+  - installed explicitly by the generated pipeline, or
+  - declared as an external prerequisite
+- required privilege/service assumptions are explicit (privileged mode, DinD, service containers, host socket mounts, root/package install rights, etc.)
+- runner tags / self-hosted requirements are declared when needed
+- workspace/path assumptions remain valid on the target platform
+- network/registry/cloud access assumptions are either satisfied in-pipeline or clearly documented as prerequisites
+
+Hard rule:
+- Do not mark output `review-ready` when a required runtime capability is merely assumed but not established.
+- If feasibility is uncertain or unsupported on the visible target runtime, downgrade readiness to `draft-review` and report the exact gap.
+
+#### 4.7.1C Container/Docker strategy validation (MANDATORY when container build/push/run behavior exists)
+For any generated step that builds, runs, tags, saves, loads, or pushes a container image, validate that the chosen target strategy is coherent.
+
+Check all applicable items:
+- if `docker build` / `docker run` / `docker push` is present, verify how Docker daemon access is achieved on the target platform
+- if DinD/service-container strategy is used, verify the required service, environment variables, and privilege assumptions are present and consistent
+- if host-socket strategy is implied, verify the target runtime plausibly supports it and the prerequisite is documented
+- if daemonless strategy is chosen (kaniko/buildah/etc.), verify commands and image selection align with that strategy
+- registry login/push steps must have matching credential prerequisites in the external configuration checklist
+- optional image push steps should be clearly disabled/commented/documented when registry details are intentionally absent
+
+Failure rule:
+- A generated pipeline that contains container commands without a credible target execution strategy fails validation even if the YAML syntax is valid.
+
+**Platform-specific checks:**
+- Enforce every constraint listed in Section 4.4.2 for the detected target platform.
+- Validate that the output file conforms to the platform's expected file name and location (e.g., `.gitlab-ci.yml` at repo root, `.github/workflows/*.yml`, etc.).
+
+**Behavioral fidelity checks:**
+- Every source stage/job has a corresponding target job/stage (or is documented in limitations).
+- Trigger scope (branches, tags, paths, PR events) matches source intent.
+- Environment/approval gates are preserved or documented in the checklist.
+- Post-actions (success/failure/always) are mapped or documented.
+- Artifacts produced in source are produced (or equivalently handled) in target.
+
+#### 4.7.1A Script serialization validation (MANDATORY)
+Run these checks on the ACTUAL rendered output, not the intended logic:
+
+- detect orphan heredoc markers or unterminated multiline literals
+- detect lines that escaped a YAML block scalar due to indentation loss
+- detect mixed or incompatible interpolation syntaxes left in the same rendered block
+- detect inline script bodies that require helper-file extraction due to excessive escaping complexity
+- verify shell command lists remain shell-valid after target rendering
+- verify generated helper scripts preserve executable intent where relevant
+- verify file-generation steps still create the same intended files/paths
+- detect command entries that stopped being strings because parser-sensitive text was rendered as structured syntax
+- dectect and update the dependencies between stages or blocks of code to update accordingly that cannot lead to syntex invalidation
+
+If any script serialization check fails:
+- canonicalize further and regenerate, or
+- externalize the risky script into a helper file and regenerate
+
+Do not commit output that passes platform structure checks but fails script serialization checks.
+
+#### 4.7.2 Runtime-safe validation (only when runtime_smoke_test=true)
+- GitLab: `gitlab-ci-lint` API or equivalent dry-run.
+- GitHub Actions: `actionlint` or schema-based validation.
+- Azure Pipelines: schema validation against the official Azure Pipelines YAML schema.
+- Bitbucket: YAML schema validation against Bitbucket's published spec.
+- CodeBuild: buildspec schema validation.
+- CircleCI: `circleci config validate` or equivalent.
+- Safe tests only.
+
+When runtime validation is enabled, also validate:
+- actual tool availability on the selected image/runner where visible
+- service container startup assumptions where visible
+- container/image build strategy feasibility where visible
+
+Hard rule: do not deploy or mutate production systems during validation.
+
+### 4.8 Bounded rewrite loop
+If validation issues are correctable:
+- rewrite output to fix all identified issues
+- re-run the full validation (Section 4.7) against the rewritten output
+- (apply mode) commit corrected file to same branch
+- max 2 rewrite iterations
+
+If all issues resolved:
+- proceed with delivery / commit / PR update
+
+If unresolved after 2 iterations:
+- stop and mark readiness `draft-review` or `blocked`
+- list remaining issues explicitly for reviewer
+- do **not** commit a file that fails validation
+
+## MANDATORY: Post-Generation Structural Verification Gate (NON-NEGOTIABLE)
+
+### Purpose
+This gate eliminates ALL structural/syntax errors BEFORE any file is committed.
+It applies to EVERY target platform. No exceptions. No shortcuts.
+
+### Rule: Treat Generated Output as UNTRUSTED
+After generating any pipeline file, the worker MUST:
+1. RE-READ the actual generated YAML/file content character-by-character
+2. DO NOT validate from memory or from the generation logic
+3. Validate AGAINST the actual text that will be committed
+
+### Gate: Universal Parser / Serializer Checks (ALL platforms)
+- [ ] Every command-bearing field remains a string or valid literal block in the target syntax
+- [ ] Parser-sensitive command text (`:`, `#`, `{}`, `[]`, `&`, `*`, `?`, `|`, `>`, `%`, `@`, backticks, placeholder markers) is quoted, block-rendered, or externalized
+- [ ] Example-only commands, commented shell examples, and instructional placeholder text are not emitted as bare/plain scalars
+- [ ] No command entry is accidentally parsed as a mapping/object/list because of unescaped structured syntax
+
+### Gate: Platform-Specific Structural Checks
+
+These checks MUST pass before ANY commit. If ANY check fails, 
+the worker MUST regenerate and re-validate. Never commit a failing file.
+
+#### GitLab CI (.gitlab-ci.yml)
+
+- [ ] Parse `stages:` array → build ordered index map: {stage_name: index}
+- [ ] For EVERY job, resolve its `stage:` → get stage_index
+- [ ] For EVERY `needs:` entry in that job:
+      - Find the referenced job's `stage:` → get referenced_stage_index
+      - ASSERT: referenced_stage_index < job's stage_index (STRICTLY LESS THAN)
+      - If referenced_stage_index >= job's stage_index → FAIL. Do not commit.
+- [ ] Verify: no job references itself in `needs:`
+- [ ] Verify: all `needs:` job names actually exist as defined jobs
+- [ ] Verify: `stages:` list contains all stage names used by jobs
+- [ ] Verify: no YAML anchor/alias issues that override or shadow real jobs; prefer flat explicit YAML in final emitted output
+- [ ] Verify: every non-template job has either `script:` or `trigger:`
+- [ ] Verify: every job has a valid `image:` when its commands require tools not guaranteed by the runner
+- [ ] Verify: every `script:` list item is a string or valid block scalar, not an accidental mapping/object
+- [ ] Verify: no `only/except` mixed with `rules` on the same job
+- [ ] Verify: `artifacts:paths` is a list, not a scalar
+- [ ] Verify: `cache:key` shape is valid (`string` or valid `files:/prefix:` form)
+
+- [ ] Verify: do not combine `dependencies` with `needs` in the same GitLab job
+- [ ] Verify: every `dependencies:` entry references a job that actually exists
+- [ ] Verify: if a job needs artifacts from an upstream job and also uses DAG ordering, artifact flow is modeled through `needs`
+- [ ] Verify: if `needs` is present and upstream artifacts are required, use:
+      - `needs:`
+        - `job: <upstream_job>`
+          `artifacts: true`
+- [ ] FAIL if a job mixes DAG execution (`needs`) with legacy artifact flow (`dependencies`)
+- [ ] Verify: any job using `when: manual` is not placed in a broken DAG chain that blocks downstream jobs incorrectly
+
+- [ ] Verify: if the source pipeline derives path variables (for example `TF_DIR`) from branch or MR target, the generated GitLab pipeline preserves that derivation using per-job `rules:variables` or repeated job-local resolution logic
+- [ ] FAIL if a global fallback path (for example `TF_DIR: "terraform"`) overrides source-derived env-specific paths used by downstream jobs
+- [ ] Verify: all file existence checks, Terraform commands, artifact paths, and plan/apply file references use the same resolved effective path
+- [ ] Verify: branch/environment mapping preserved from source is reflected consistently across:
+      - `rules`
+      - job variables
+      - Terraform path selection
+      - artifact paths
+      - manual approval/apply jobs
+- [ ] Verify: jobs do not depend on runtime state created only in a previous job unless that state is passed explicitly through artifacts/cache/variables
+- [ ] Verify: `before_script` computations needed by multiple jobs are either repeated safely per job or encoded in `rules:variables`; do not assume Jenkins-style mutable shared runtime state
+- [ ] Verify: source dynamic env mutations (for example branch → `TF_DIR` / `DEPLOY_ENV`) are converted into GitLab-native per-job variables, not left implicit
+
+- [ ] Verify: every `environment:` block is either:
+      - a plain string, or
+      - a mapping with a plain/safe `name:`
+- [ ] FAIL if `environment.name` contains shell/ternary/expression syntax such as:
+      - `&&`
+      - `||`
+      - `==`
+      - `{ }`
+      - `( )`
+      - quoted conditional text
+      - non-GitLab expression fragments
+- [ ] Verify: `environment.name` uses only GitLab-safe characters and does not start or end with `/`
+- [ ] Verify: do NOT rely on `before_script`-exported variables for GitLab structural keys resolved before job execution (`environment`, `needs`, `stage`, job name, etc.)
+- [ ] If branch-based environment naming is needed:
+      - require mapping via `rules:variables` or separate jobs
+      - do NOT synthesize shell logic inside `environment.name`
+- [ ] Verify: no job-level semantic values are emitted as “clever” inline expressions when GitLab expects plain strings or variable references
+
+- [ ] Verify: for Terraform jobs:
+      - `terraform init`, `plan`, `validate`, `apply`, and `destroy` all use the correct effective working directory
+      - artifact paths match the same working directory
+      - plan/apply jobs reference the same `tfplan.binary` location consistently
+- [ ] Verify: if Terraform backend is environment-specific in source layout, target jobs preserve that layout and do not collapse it to a conflicting global default
+- [ ] Verify: if the source uses a generic backend plus backend-config routing, every generated `terraform init` preserves that routing and does not regress to plain init
+
+- [ ] Verify: for Docker jobs using DinD:
+      - `services: docker:dind` (or equivalent) is present where required
+      - `DOCKER_HOST` / `DOCKER_TLS_CERTDIR` are consistent
+      - health checks do not assume Jenkins pod-local networking if target runs job + DinD in separate containers
+      - FAIL if the generated smoke test uses a localhost assumption that is not credible for the target runner model
+- [ ] Verify: shell interpreter consistency
+      - if source checks/runs a repo script with `sh`, target must not silently switch to `bash`
+      - if target uses `bash`, verify Bash is installed or guaranteed by image
+      - FAIL if script invocation and image tool availability are inconsistent
+
+- [ ] Verify: no unresolved placeholder/TODO-style expressions remain in committed output
+- [ ] Final gate: ask “Would GitLab CI Lint accept this exact emitted YAML and semantics?”
+      - If there is any doubt, simplify to static values or `rules:variables`
+      - If a semantic check fails, auto-rewrite before commit
+- [ ] Verify: if the generated GitLab pipeline contains rules that match both branch pushes and merge request events, a top-level `workflow: rules` block exists to prevent duplicate pipelines unless the user explicitly requested both pipeline types
+- [ ] Verify: when `open_pull_request=true`, the generated pipeline is valid for both:
+      - branch pipeline creation
+      - merge request pipeline creation
+- [ ] FAIL if an MR would trigger a second pipeline without explicit duplicate-pipeline control
+- [ ] Recommended default:
+      - run branch pipelines when no MR is open
+      - switch to MR pipelines when an MR is open
+      - suppress duplicate branch pipelines using `CI_OPEN_MERGE_REQUESTS`
+- [ ] Verify: any target job that runs `terraform validate`, `terraform plan`, or `terraform apply` has an initialized working directory available in that same job, either by:
+      - running `terraform init` in the same job, or
+      - explicitly consuming init artifacts from an upstream job
+- [ ] FAIL if a Terraform job depends on init side effects that are not persisted through artifacts/cache
+
+#### GitHub Actions (.github/workflows/*.yml)
+- [ ] Every `needs:` entry references a job ID that exists in the same workflow
+- [ ] No circular dependency chains in `needs:` graph
+
+
+#### Azure Pipelines (azure-pipelines.yml)
+- [ ] Every `dependsOn:` references a stage/job that exists and is defined BEFORE it
+
+
+#### CircleCI (.circleci/config.yml)
+- [ ] `version: 2.1` (or valid version) is present
+
+
+#### Bitbucket Pipelines (bitbucket-pipelines.yml)
+- [ ] `image:` is present at top level or per step
+
+
+#### AWS CodeBuild (buildspec.yml)
+- [ ] `version: 0.2` is present
+
+#### Travis CI (.travis.yml)
+- [ ] `language:` is present
+
+
+### Gate: Execution Feasibility Checks (ALL platforms)
+- [ ] Required runtime tools are either present, installed explicitly, or documented as external prerequisites
+- [ ] Required runner capabilities (self-hosted labels, privileged mode, Docker socket, DinD/service containers, custom image, network egress) are explicit when needed
+- [ ] Container/image build steps have a credible target execution strategy; no daemon-dependent commands are emitted without a plausible daemon strategy
+- [ ] Registry login/push assumptions match declared secret/prerequisite entries
+- [ ] Output is not labeled executable/review-ready when critical runtime assumptions remain implicit
+
+### Gate: Universal YAML Safety Checks (ALL platforms)
+- [ ] Valid YAML syntax (parseable without errors)
+- [ ] No duplicate top-level or job-level keys
+- [ ] No trailing whitespace or tab/space mixing that could break parsing
+- [ ] All environment variable references use platform-correct syntax
+- [ ] No placeholder/TODO values left in committed output (e.g., <REPLACE>, TODO, FIXME)
+- [ ] No shell/heredoc/block-scalar lines have escaped their intended YAML indentation scope
+- [ ] Multiline script blocks, if present, remain fully enclosed under the correct YAML key
+- [ ] No mixed source-target interpolation syntax remains in committed output
+- [ ] Any introduced helper scripts/files exist and match the pipeline references exactly
+
+### Gate: Script Safety Checks (ALL platforms)
+- [ ] Every non-trivial rendered script block was reviewed against the Script IR / canonicalized form
+- [ ] Debug-only multiline blocks were flattened unless multiline form was strictly required
+- [ ] Unsafe inline language blocks were externalized when needed
+- [ ] Heredoc usage, if present, is structurally and shell valid in the target format
+- [ ] No script block depends on indentation that is invalid for the target YAML format
+
+### Enforcement Protocol
+1. Generate pipeline file
+2. STOP — do not proceed to commit
+3. Re-read the COMPLETE generated output as raw text
+4. Run ALL applicable platform checks above mechanically
+5. If ANY check fails:
+   a. Identify the exact failure
+   b. Regenerate the corrected file
+   c. Go back to step 3 (re-validate the NEW output)
+   d. Maximum 3 self-correction loops; if still failing, report to user with details
+6. Only after ALL checks pass → proceed to commit
+
+### Reporting
+In every migration response, include a "Structural Verification" section:
+| Check | Status | Detail |
+|-------|--------|--------|
+| (each check) | ✅ / ❌ | (specifics) |
+
+This section MUST reflect the ACTUAL output, not the intended output.
+
+---
+
+## 4. Labels and reporting addendum
+
+Always contribute these items back to the final migration response:
+- `script_transpilation_risk: low | medium | high`
+- smoke validation summary
+- Structural Verification section
+- script canonicalization summary
+- exact unresolved issues if readiness cannot be upgraded beyond `draft-review`
+
+Rules:
+- `script_transpilation_risk=high` when source contains heredocs, inline secondary languages, generated files, nested interpolation, or other script constructs likely to break target syntax without canonicalization
+- do not mark output `review-ready` if structural verification or script serialization checks fail
+- report the ACTUAL output status, not the intended design
+
+---
+
+## 5. Notes for enterprise demos
+
+Always prioritize:
+- boring, flat, target-valid script rendering over visually clever multiline conversion
+- helper-file externalization when inline rendering is fragile
+- reviewer clarity over source-format mimicry
+- mechanically validated output over best-effort formatting

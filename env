@@ -1,0 +1,28 @@
+[root@ip-172-30-0-229 bin]# cat /etc/codeme-mcp.env
+MCP_SHARED_TOKEN=d446eb832abd9d0ae6cd
+PUBLIC_HOST=44.199.226.119
+
+AWS_REGION=us-east-1
+AWS_DEFAULT_REGION=us-east-1
+
+ARTIFACT_BUCKET=
+STATUS_TABLE=
+STATE_MACHINE_ARN=
+
+VCS_DEFAULT_PROVIDER=gitlab
+
+# GitLab
+GITLAB_API_BASE_URL=https://git.epam.com/api/v4
+GITLAB_TOKEN=Jm2st
+
+# Keep old names too for backward compatibility if needed
+GIT_API_BASE_URL=https://<your-real-gitlab-host>/api/v4
+GIT_TOKEN=<your-real-gitlab-token>
+
+# GitHub
+GITHUB_API_BASE_URL=https://api.github.com
+GITHUB_TOKEN=
+
+# Bitbucket
+BITBUCKET_API_BASE_URL=https://api.bitbucket.org/2.0
+BITBUCKET_TOKEN=

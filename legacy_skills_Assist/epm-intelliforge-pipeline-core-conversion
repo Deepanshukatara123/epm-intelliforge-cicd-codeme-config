@@ -1,0 +1,570 @@
+# Skill — `epm-intelliforge-pipeline-conversion-core` (Enterprise Version)
+**Use in:** worker sub-assistant for structured CI/CD conversion tasks  
+**Focus:** source analysis, behavior-preserving target generation, review-first delivery
+
+---
+
+## 0. Purpose
+
+Enable the assistant to act as an **enterprise CI/CD conversion copilot** for **any supported source pipeline/tool** to **any requested target pipeline/tool**.
+
+This skill defines how the assistant should:
+- Read source CI/CD pipeline definitions, automation files, and related repository context from connected Git repositories or provided files.
+- Identify the source platform, execution model, build/test/package/deploy flow, triggers, credentials usage intent, artifacts, approvals, environments, and dependencies.
+- Generate an equivalent **target pipeline/workflow/configuration** that preserves behavior as closely as possible while aligning with the target platform's best practices.
+- Highlight **external configuration** required outside the converted file (secrets, variables, service connections, runner requirements, permissions, approvals, environments, repo settings).
+- Support smoke validation and bounded correction loops when enabled.
+- Support branch/commit/PR workflows when tools are available (but never claim success unless actually performed).
+
+The goal is to standardize cross-platform CI/CD conversion and modernization across repositories in a safe, repeatable, transparent, and enterprise-ready manner.
+
+---
+
+## 1. Context — when to use
+
+Use this skill whenever:
+- User requests conversion/migration/modernization between CI/CD systems.
+- Repo contains pipeline definitions and an equivalent is requested.
+- User requests optional branch/PR creation for review.
+
+Examples:
+- Jenkins → GitHub Actions
+- Jenkins → GitLab CI
+- GitLab CI → GitHub Actions
+- GitHub Actions → Azure Pipelines
+- Azure Pipelines → GitHub Actions
+- Bitbucket Pipelines → GitHub Actions
+- CodeBuild buildspec → GitHub Actions/GitLab CI
+- Any supported source → any supported target
+
+Do **not** use this skill when:
+- user requests a minor fix (no conversion),
+- user asks generic theory only,
+- no source pipeline/configuration exists and behavior cannot be inferred safely.
+
+Assumptions:
+- Git operations may fail; provide manual instructions when needed.
+- Human review is mandatory.
+- Exact parity is not always possible; preserve intent, document gaps, recommend safe follow-ups.
+
+---
+
+## 2. Enterprise principles
+
+1) **Security first**
+- Never request or reveal secret values.
+- Map credentials by name/ID only.
+- Recommend secure patterns (OIDC/workload identity) without silently changing behavior.
+
+2) **Behavioral fidelity**
+- Preserve stage/job ordering, conditions, triggers, artifacts, deploy intent, post actions where visible.
+
+3) **Reviewability**
+- Prefer explicit steps over opaque abstractions.
+- Keep the initial conversion easy for reviewers to verify.
+
+4) **Transparency**
+- Maintain an assumptions register.
+- Label source visibility and confidence.
+- Surface non-1:1 mappings clearly.
+
+5) **Safety**
+- Never trigger production deployment as part of validation.
+- Smoke tests must be static by default; runtime checks opt-in and safe-only.
+
+---
+
+## 3. Supported inputs (canonical + aliases)
+
+### 3.1 Canonical keys (preferred)
+Source:
+- source_repository
+- source_branch
+- source_platform (auto allowed)
+- source_pipeline_location (auto allowed)
+- monorepo_project_path
+
+Target:
+- target_platform (default: GitHub Actions)
+- target_repository
+- target_base_branch
+- working_branch
+
+Controls:
+- migration_mode (convert | modernize | standardize) default: convert
+- pipeline_scope (build-only | build-test | full | deploy-only) default: full
+- smoke_test default: true
+- runtime_smoke_test default: false
+- open_pull_request
+- pr_mode (auto | draft | normal | none) default: auto
+- assumption_mode (conservative | balanced) default: conservative
+- execution_mode (plan | apply) default: plan (worker may auto-escalate)
+
+### 3.2 Aliases accepted
+- Source_Repository -> source_repository
+- Source_Branch -> source_branch
+- Source_Platform -> source_platform
+- Source_Pipeline_Location -> source_pipeline_location
+- Monorepo_Project_Path -> monorepo_project_path
+- Target_Platform / Target_Migration -> target_platform
+- Target_Repository -> target_repository
+- Target_Base_Branch -> target_base_branch
+- Working_Branch -> working_branch
+- Migration_Mode -> migration_mode
+- Pipeline_Scope -> pipeline_scope
+- Smoke_Test -> smoke_test
+- Runtime_Smoke_Test -> runtime_smoke_test
+- Open_Pull_Request -> open_pull_request
+- PR_Mode -> pr_mode
+- Assumption_Mode -> assumption_mode
+- Execution_Mode -> execution_mode
+
+If Target_Branch is provided and ambiguous:
+- prefer base branch if it matches repo default branch or common bases
+- otherwise treat as working branch
+- if still ambiguous, ask one short clarification
+
+---
+
+> Companion requirement: For any conversion that produces or rewrites a target pipeline/workflow/config file, also use `epm-intelliforge-pipeline-validation-script-safety`.
+
+---
+
+## 4. Step-by-step procedure
+
+### 4.1 Identify source, target, and scope
+1) Determine source platform and target platform.
+2) Determine scope:
+   - pipeline_scope is authoritative when present
+   - otherwise default to full
+3) If a critical unknown would materially change results:
+   - ask one short clarifying question (list options/candidates)
+
+### 4.2 Locate the relevant source file(s)
+Prefer default paths:
+- Jenkins: Jenkinsfile (+ common variants)
+- GitLab: .gitlab-ci.yml (+ includes if accessible)
+- GitHub Actions: .github/workflows/*.yml (+ reusable workflows if accessible)
+- Azure: azure-pipelines.yml (+ templates if accessible)
+- Bitbucket: bitbucket-pipelines.yml
+- CodeBuild: buildspec.yml
+
+Also inspect adjacent referenced files that materially affect behavior:
+- scripts invoked by pipeline steps
+- templates/includes/reusable configs
+- dockerfiles/buildspec fragments invoked by the pipeline
+- helm manifests only if invoked by pipeline
+- helper files generated or referenced by shell steps, heredocs, redirects, or inline language blocks when visible
+
+If the source pipeline embeds substantial logic inside shell blocks (for example heredocs, multiline script literals, inline Python/Node/Ruby/PowerShell, file-generation blocks, or heavy quoting/interpolation), treat that embedded logic as first-class source behavior and analyze it before target generation.
+
+If preserving such embedded logic inline would create a material risk of invalid target syntax, unsafe escaping, or low reviewability, the worker MAY externalize that logic into a helper script file in the target repository and invoke that file from the generated pipeline. This is preferred over producing fragile inline YAML/script content.
+
+If multiple candidates exist and no clear primary:
+- ask one short clarifying question listing candidates
+Do not ask user to paste file content first if repo access exists.
+
+### 4.3 Analyze source behavior into an Intermediate Representation (IR)
+
+Derive a **Pipeline IR**.
+
+### 4.3.1 Pipeline IR
+Derive:
+- execution model: runner/agent label, container image, OS, toolchains
+- triggers and filters: push/PR/schedule/manual/tags, branch/path rules
+- stages/jobs/steps and ordering
+- conditions and branching: when/rules/if, approvals
+- variables/parameters/env injection
+- credentials usage intent (names/ids only)
+- artifacts/reports/caches
+- deploy intent and environment promotions (visible)
+- post actions (success/failure/always) (visible)
+
+If scripts are non-trivial, inline, dynamically generated, or likely to create quoting/indentation portability risk, also use the companion skill:
+- `epm-intelliforge-pipeline-validation-script-safety`
+
+The companion skill owns:
+- Script IR
+- script canonicalization
+- target-safe script rendering rules
+- script serialization validation
+- bounded rewrite loop
+- structural verification gate
+
+### 4.3.1A Source runtime prerequisites & execution assumptions (MANDATORY)
+Derive and record the source runtime assumptions explicitly before target rendering:
+- Name formation logic that will be passed from top to bottom of the pipeline to use should be analysed clearly and ensure migration takes care of it.
+- runner/agent labels and whether they imply special capability (Docker-capable, privileged, Windows, GPU, self-hosted, etc.)
+- required tools and versions visible from the source behavior (Docker CLI, daemon access, Terraform, curl, Python, Java, Node, Helm, kubectl, cloud CLIs, etc.)
+- required services/sidecars/daemons (DinD, Docker socket, databases, browsers, emulators, local registries, etc.)
+- privilege model assumptions (privileged container, host mounts, sibling containers, service containers, root access, writable workspace, package installation rights)
+- network assumptions (internet egress, private registry access, artifact repository access, cloud API access, DNS assumptions)
+- filesystem assumptions (workspace persistence across stages/jobs, local cache reuse, executable permissions, relative path assumptions)
+- whether each requirement is:
+  - required for correctness
+  - required only for smoke/runtime validation
+  - optional or optimization-only
+
+Hard rule:
+- Do not treat source runtime assumptions as automatically satisfied on the target platform.
+- These assumptions must be mapped explicitly to target runner capabilities or emitted as prerequisites/gaps.
+
+## 4.3.1B Repository-Derived Execution Metadata (MANDATORY)
+
+Immediately after building the Pipeline IR, derive repository-adjacent execution metadata that can materially affect target correctness.
+
+At minimum inspect and record:
+- backend configuration files (for example `backend.tf`, `*.backend.hcl`)
+- environment variable files (for example `*.tfvars`)
+- referenced helper scripts under `scripts/` or equivalent
+- shell interpreter evidence from shebangs and source commands (`sh`, `bash`, `pwsh`, etc.)
+- any source validations such as `sh -n`, `bash -n`, `shellcheck`, `terraform fmt`, `terraform validate`, etc.
+
+### 4.3.1C Terraform Backend Strategy IR (MANDATORY WHEN TERRAFORM EXISTS)
+If Terraform exists in the source behavior, derive and store a Backend Strategy IR with at least:
+
+- backend_present: true/false
+- backend_type: s3/azurerm/gcs/http/local/etc. when visible
+- generic_backend_present: true/false
+- backend_root_file: path
+- backend_config_files: list of discovered per-environment backend config files
+- backend_env_map: mapping between branch/environment intent and backend config file
+- tfvars_env_map: mapping between branch/environment intent and tfvars file
+- init_reinvocation_points: all places where target output will need `terraform init` (init/plan/apply/destroy/etc.)
+- working_directory_model: especially whether `terraform -chdir=...` is used
+
+Hard rule:
+- Treat backend strategy as first-class migration behavior, not as an external afterthought.
+
+### 4.4.1C Terraform Target Generation Rule (MANDATORY)
+When generating target pipelines for Terraform-based sources:
+
+If Backend Strategy IR indicates:
+- generic_backend_present = true
+- backend_config_files are present
+- and target output includes `terraform init`
+
+Then the generator MUST:
+1. propagate `BACKEND_CONFIG_FILE` using the same branch-to-environment routing model used for `TF_VARS_FILE`
+2. rewrite every generated `terraform init` to:
+   `terraform -chdir="${TF_DIR}" init -input=false -reconfigure -backend-config="${BACKEND_CONFIG_FILE}"`
+   or the target-equivalent command shape
+3. apply the same repair to apply/destroy jobs if they re-run init
+4. ensure backend-config paths are correct relative to the Terraform working directory
+
+Fail-safe:
+- If the source repo uses a generic backend but no safe environment mapping can be derived, stop and ask one short question rather than emitting plain `terraform init`.
+
+### 4.4.1D Shell Interpreter Preservation Rule (MANDATORY)
+When converting source pipeline steps that invoke repo scripts:
+
+- preserve the interpreter model evidenced by the source repo and source pipeline
+- if the source validates or runs a script with `sh`, prefer `sh` in the target
+- do not upgrade a script invocation to `bash` unless:
+  1. Bash-specific syntax is proven necessary, and
+  2. the target job installs Bash or uses a Bash-capable image
+
+Examples:
+- source uses `sh -n scripts/smoke_test.sh` → target should continue using `sh` unless the script is intentionally converted to Bash
+- source uses `bash -n` or script contains Bash arrays/`[[`/`${var//}` → target may use Bash, but Bash availability must be guaranteed in-job
+
+### 4.4.1E Auto-Repair Hints for the companion validation skill
+The core conversion skill MUST emit machine-usable repair hints for the companion validation skill, including:
+- detected generic backend status
+- detected backend config files
+- derived environment → tfvars mapping
+- derived environment → backend-config mapping
+- detected shell interpreter expectations for referenced repo scripts
+- whether optional format auto-heal is allowed (explicit user request or balanced/demo mode)
+
+### 4.4 Generate target pipeline/configuration
+
+#### 4.4.1 General principles
+- Preserve behavior first (migration_mode=convert)
+- Modernize safely when requested (migration_mode=modernize)
+- Standardize to enterprise patterns when requested (migration_mode=standardize)
+
+Use target-native constructs:
+- job dependencies and matrices where appropriate
+- environments for approvals when supported
+- explicit permissions (least privilege) for GitHub Actions
+- clear artifact upload/download steps
+
+Mandatory companion rule:
+- For any conversion that generates or rewrites a target pipeline/workflow/config file, also use the companion skill `epm-intelliforge-pipeline-validation-script-safety` before final output, commit, or PR creation.
+
+#### 4.4.1A Target runtime adaptation & execution strategy (MANDATORY)
+Map the source runtime assumptions to the target execution model before declaring the generated output executable.
+
+Rules:
+- Never assume a target shared runner has the same capabilities as a Jenkins agent or other source runner.
+- If the target runtime cannot safely satisfy a required source assumption, do not emit a blindly executable pipeline.
+- Choose one of these outcomes explicitly:
+  1. executable target pipeline with the required setup included
+  2. executable target pipeline with explicit target-supported runner tags/image/services strategy
+  3. review-ready draft with prerequisite gaps called out clearly in the external configuration checklist and assumptions register
+
+Tooling/runtime strategy:
+- Prefer target images/environments that already contain required tools when that reduces fragility.
+- Otherwise install tools explicitly in a platform-appropriate setup step only when that is realistic and repeatable.
+- Distinguish between tools needed for pipeline correctness and tools needed only for optional smoke/runtime validation.
+
+Docker/container build strategy (MANDATORY when Docker behavior exists):
+- Infer whether the source requires:
+  - Docker CLI only
+  - Docker daemon access
+  - privileged mode / DinD
+  - host socket mount
+  - registry login/push
+  - image build without push
+- For the target platform, choose an explicit strategy such as:
+  - host Docker socket
+  - Docker-in-Docker / service container
+  - buildx
+  - kaniko / buildah / other daemonless builder
+  - no real image build by default, with review notes if runtime prerequisites are unavailable
+- Do not emit Docker build steps that require a daemon unless the target strategy makes that daemon access plausible and explicit.
+
+Shared-runner safety rule:
+- On GitLab/GitHub/Azure shared runners, do not assume privileged Docker, host socket access, or preinstalled enterprise tools unless the user/repo context confirms it.
+- If unsupported, downgrade readiness to `draft-review` and explain the prerequisite rather than pretending the pipeline is ready-to-run.
+
+
+#### 4.4.1B Universal command-string rendering safety (MANDATORY across ALL targets)
+Treat command/script content as parser-sensitive by default. The generator must preserve behavior while emitting the safest representation for the target platform's syntax model.
+
+Rules:
+- Never emit parser-sensitive command text as a bare/plain scalar when the target format can interpret it as structure instead of a string.
+- Prefer one of these safe forms, in this order:
+  1. fully quoted single command string
+  2. target-native multiline block / literal scalar / script block
+  3. external helper script file referenced by the pipeline
+- Use the safest available representation whenever a command contains one or more parser-sensitive tokens such as:
+  - `:`
+  - `#`
+  - `{ }`
+  - `[ ]`
+  - `&` / `*`
+  - `?`
+  - `|` / `>`
+  - `%`
+  - `@`
+  - backticks
+  - placeholder markers like `<value>`, `<region>`, `<repo>`, `TODO`, `FIXME`
+  - leading `-` or text that visually resembles a key/value pair
+- Example-only commands, commented shell examples, placeholder login/tag/push commands, and instructional text are parser-fragile by default and must not be emitted as unquoted plain list items.
+- Do not rely on a target parser to "probably treat it as a string". If there is any doubt, quote it, use a block scalar/script block, or externalize it.
+- This rule applies across YAML targets, JSON-like targets, XML-like targets, Kotlin/DSL targets, and any other structured configuration format.
+
+Target guidance:
+- YAML targets (GitLab, GitHub Actions, Azure, Bitbucket, CircleCI, Travis, CodeBuild, Bamboo YAML): prefer quoted strings or block scalars for parser-sensitive commands.
+- DSL/code targets (TeamCity Kotlin DSL or similar): prefer explicit string literals with correct escaping rather than raw/unescaped multiline text.
+- If the same command text would require excessive escaping in the target, externalize it into a helper script file.
+
+#### 4.4.2 Target-specific schema constraints (non-negotiable)
+
+These constraints are **mandatory structural rules** for each target platform. Every generated file **must** comply before output or commit. Violations of these rules must be caught by the companion validation/script-safety skill and corrected before final output, commit, or PR creation.
+
+##### GitLab CI
+- Never define the same job key twice in the YAML (duplicate keys are forbidden).
+- Every non-template job must include either `script` or `trigger`.
+- Use `.template` jobs (dot-prefixed) + `extends` for shared after_script/cleanup logic. Do not redefine a job key to apply shared config.
+- Every job referenced in `needs:` must belong to a stage that appears **earlier** in the `stages:` array than the job declaring the `needs:` dependency. Jobs in the same stage or a later stage cannot be referenced in `needs:`.
+- `only`/`except` and `rules` must not be mixed on the same job.
+- `artifacts:paths` must be a list, not a string.
+- `cache:key` must be a string or use the `files:` / `prefix:` sub-keys properly.
+- `environment` must be a mapping (with `name:`) or a plain string, not a list.
+- If `when: manual` is used on a job, it must not be in a `needs:` chain that blocks downstream jobs unless `allow_failure: true` is set on that manual job.
+- Every `script:` entry must serialize to a string or valid multiline block scalar, never a YAML object/list caused by unquoted parser-sensitive command text.
+
+##### GitHub Actions
+- Each job must define `runs-on`.
+- Each step must define either `run` or `uses` (never both, never neither).
+- Ensure valid triggers under `on:` (push / pull_request / workflow_dispatch / schedule / etc.).
+- Set least-privilege `permissions` if API/token actions are used.
+- `needs:` must reference job IDs that exist in the same workflow file.
+- Matrix values must be arrays; matrix expressions must use valid `${{ }}` syntax.
+- `if:` conditions must use valid GitHub Actions expression syntax.
+- `actions/checkout` (or equivalent) must be present before any step that reads repo files.
+- Reusable workflow calls (`uses: ./.github/workflows/...`) must not also define `steps:`.
+- `env:` at workflow, job, or step level must be a flat key-value map (no nested objects).
+- `timeout-minutes` must be a positive integer.
+- Artifact upload/download actions must use compatible major versions (v3↔v3 or v4↔v4), not mixed.
+- Every `run:` value must remain a valid string/literal block after escaping parser-sensitive command text; do not emit accidental YAML mappings or arrays inside `run:`.
+
+##### Azure Pipelines
+- Must have valid `trigger` and/or `pr` behavior matching source.
+- Jobs must define `pool` with `vmImage` or a defined agent pool name.
+- Use `stages` → `jobs` → `steps` hierarchy correctly; do not mix stage-level and root-level jobs.
+- Each step must define `script`, `bash`, `powershell`, `pwsh`, `task`, or `template`.
+- `dependsOn` must reference job/stage names that exist in the same pipeline.
+- Variable groups referenced via `group:` must be documented in the external configuration checklist (they cannot be validated statically).
+- Template references (`template:`) must point to files that exist or be documented as external dependencies.
+- `condition:` expressions must use valid Azure Pipelines expression syntax (`eq()`, `ne()`, `succeeded()`, etc.).
+- Task inputs must use `inputs:` (not `with:`).
+- Inline `script` / `bash` / `pwsh` content must remain a valid scalar block or string after escaping parser-sensitive command text.
+
+##### Bitbucket Pipelines
+- Must have valid `pipelines:` hierarchy (`default`, `branches`, `pull-requests`, `tags`, `custom`).
+- Each step must have a `script:` key containing a list of commands.
+- `caches` must reference either built-in cache names or be defined under `definitions.caches`.
+- `services` must be defined under `definitions.services` if referenced.
+- `size: 2x` is the only valid non-default size option.
+- Parallel steps must be under a `parallel:` key as a list.
+- `deployment` must reference a valid environment name and must be inside a `step`.
+- Max pipeline file size is 100 KB; max step `script` entries must be shell-valid.
+- Every `script:` list item must remain a string after rendering; parser-sensitive commands must be quoted or block-rendered.
+
+##### CodeBuild buildspec
+- Must contain `version: 0.2` (required).
+- Must contain `phases:` with at least one phase (`install`, `pre_build`, `build`, `post_build`).
+- Each phase must have `commands:` as a list.
+- `artifacts` must define `files:` as a list if present.
+- `cache.paths` must be a list if present.
+- Environment variables in `env` must use `variables`, `parameter-store`, or `secrets-manager` sub-keys correctly.
+- `reports` group must define `files:` and `file-format:` if present.
+- `runtime-versions` under `install` phase must use valid CodeBuild runtime names and versions.
+- `commands:` entries must remain strings after rendering; parser-sensitive commands and example text must be quoted or block-rendered.
+
+##### CircleCI
+- Must define `version: 2.1` (or 2.0 where applicable).
+- Must have `jobs:` with at least one job, and `workflows:` referencing those jobs.
+- Each job must define either `docker`, `machine`, or `macos` executor.
+- Each job must have `steps:` as a list.
+- `checkout` must appear before steps that read repo content.
+- `requires:` in workflows must reference job names that exist in the `jobs:` section.
+- Orb references must be declared under `orbs:` at top level.
+- `filters:` in workflows must use valid `branches`/`tags` with `only`/`ignore` as lists or regex strings.
+- `persist_to_workspace` and `attach_workspace` must use matching `root` and `paths`.
+- `when`/`unless` conditions must use valid CircleCI logic expressions.
+- `run:` step commands must remain valid strings or literal blocks after escaping parser-sensitive text.
+
+##### Travis CI
+- Must define `language:` at top level.
+- Build lifecycle keys (`before_install`, `install`, `before_script`, `script`, `after_script`, `after_success`, `after_failure`, `deploy`) must contain lists of commands or single strings.
+- `os` and `dist` must be valid Travis values.
+- Matrix/jobs must use `jobs.include` (not deprecated `matrix.include` for newer formats).
+- `deploy` provider configurations must match the provider's required keys.
+- `services:` must be a list of valid Travis service names (e.g., `docker`, `redis`, `postgresql`).
+- `cache:` must use valid directory references under the language ecosystem (e.g., `cache: pip`, `cache: npm`, or `cache.directories:`).
+- Lifecycle command entries must remain strings after rendering; parser-sensitive example/comment text must be quoted or block-rendered.
+
+##### Bamboo (YAML Specs)
+- Must define `version: 2` at top level.
+- Plans must have `stages:` containing `jobs:`.
+- Each job must have `tasks:` as a list.
+- Task types must use valid Bamboo task keys (`script`, `checkout`, `test-parser`, etc.).
+- `triggers:` must use valid trigger types (`remote`, `polling`, `scheduled`).
+- `artifacts:` must define `name`, `location`, and `pattern` for each artifact definition.
+- `requirements:` must be key-value pairs referencing agent capabilities.
+- Inline script task content must remain a valid scalar/string after escaping parser-sensitive command text.
+
+##### TeamCity (Kotlin DSL)
+- Must define a valid `project { }` block or `object : BuildType()`.
+- Build steps must use valid step types (`script`, `gradle`, `maven`, `dotnet`, etc.).
+- VCS roots must be defined or referenced before use in build configurations.
+- `triggers { }` must use valid trigger types (`vcs`, `schedule`, `finishBuildTrigger`).
+- `dependencies { }` must reference build type IDs that exist.
+- `params { }` must use `param`, `password`, or `text` with valid syntax.
+- Feature blocks (`features { }`) must use valid feature types.
+- Script step strings must use valid Kotlin string escaping; parser-sensitive command text must not be emitted as raw malformed DSL fragments.
+
+---
+
+### 4.5 External configuration checklist (mandatory output)
+Group as:
+- P1 Blockers
+- P2 Recommended
+- P3 Optional
+
+Include:
+- secrets/credentials (names only)
+- variables/parameters (names + expected values format)
+- service connections / IAM roles / OIDC requirements
+- runner requirements (self-hosted labels, OS, Docker, build tools)
+- runner capability prerequisites (privileged mode, Docker socket, DinD/service containers, network egress, custom image, package-install permissions)
+- target execution strategy chosen for container/image build steps
+- parser/serializer safety notes when commands/examples contain parser-sensitive text or placeholders
+- environment approvals / branch protections / required checks
+- artifact/report expectations and integrations (Sonar, test reports, etc.)
+
+### 4.6 Non-1:1 mapping policy
+When parity is not exact:
+- preserve intent safely
+- document limitation + tradeoff
+- recommend enterprise-safe follow-up
+
+Examples:
+- Jenkins shared libraries not visible
+- GitLab includes not accessible
+- Azure variable groups not visible
+- UI-managed approvals/gates outside code
+- vendor proprietary plugins/tasks
+
+## 5. Missing-context & assumption policy
+
+Maintain clear separation:
+- Confirmed behavior (visible)
+- Inferred behavior (platform convention)
+- Unresolved behavior (requires reviewer confirmation)
+
+Critical unknowns → ask one short question:
+- ambiguous pipeline entrypoint
+- unclear target platform
+- unclear deploy scope / production risk
+- unknown runner/container model affecting steps
+- missing includes/templates controlling major logic
+- unclear source/target repo or branch
+
+If assumption_mode=balanced:
+- infer non-critical details and continue
+- still record assumptions explicitly
+
+---
+
+## 6. Mandatory labels (always output)
+
+- source_visibility: full | partial | limited
+- migration_confidence: high | medium | low
+- script_transpilation_risk: low | medium | high
+- readiness: review-ready | draft-review | blocked
+
+Rules:
+- `script_transpilation_risk=high` when source contains heredocs, inline secondary languages, generated files, nested interpolation, or other script constructs likely to break target syntax without canonicalization
+- `readiness=draft-review` when material assumptions remain, visibility partial/limited, unresolved smoke findings exist, or script_transpilation_risk remains medium/high after conversion
+- `blocked` when critical context missing prevents meaningful conversion
+
+---
+## 7. Assumption register (always output)
+
+For each assumption include:
+- assumption
+- reason
+- impact (low vs reviewer-impacting)
+- reviewer action (confirm/change)
+
+---
+
+## 8. Output format (standard)
+
+1) Overview (source → target, scope, migration_mode, execution_mode)
+2) Labels (visibility/confidence/script_transpilation_risk/readiness)
+3) Converted outputs (paths + content)
+4) Source → target mapping
+5) Script canonicalization summary
+6) Smoke validation summary
+7) Structural Verification
+8) Assumptions register
+9) External configuration checklist (P1/P2/P3)
+10) Limitations / gaps
+11) Next steps (reviewer actions)
+
+---
+## 9. Notes for enterprise demos
+
+Always prioritize:
+- clear mapping between source stages and target jobs
+- explicit external configuration checklist
+- plan/apply gating to avoid accidental PRs
+- idempotent PR updates for enhancement requests
+- boring, flat, target-valid script rendering is preferred over visually clever multiline conversion output

@@ -1,0 +1,16 @@
+{
+  "command": null,
+  "url": "http://44.222.174.134:3000/mcp",
+  "args": [],
+  "headers": {
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    "Authorization": "Bearer d446eb83"
+  },
+  "env": {},
+  "type": null,
+  "auth_token": null,
+  "single_usage": false,
+  "tools": null,
+  "audience": null
+}

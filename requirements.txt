@@ -1,0 +1,5 @@
+mcp[cli]
+fastapi
+uvicorn[standard]
+boto3
+requests
